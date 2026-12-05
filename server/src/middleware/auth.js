@@ -1,19 +1,19 @@
 import { verifyToken } from '../utils/auth.js';
-import { db } from '../db/db.js';
+import { getSupabase } from '../db/db.js';
 import { config } from '../config.js';
 
-let _getUserStmt;
-function getUserStmt() {
-  if (!_getUserStmt) _getUserStmt = db.prepare('SELECT id, name, email, role, created_at, updated_at FROM users WHERE id = ?');
-  return _getUserStmt;
-}
-
-export function optionalAuth(req, _res, next) {
-  const token = req.cookies?.[config.cookieName] || (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+export async function optionalAuth(req, _res, next) {
+  const token =
+    req.cookies?.[config.cookieName] ||
+    (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
   if (!token) return next();
   try {
     const payload = verifyToken(token);
-    const user = getUserStmt().get(payload.sub);
+    const { data: user } = await getSupabase()
+      .from('users')
+      .select('id, name, email, role, created_at, updated_at')
+      .eq('id', payload.sub)
+      .maybeSingle();
     if (user) req.user = user;
   } catch {
     // ignore invalid token

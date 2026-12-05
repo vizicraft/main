@@ -8,14 +8,13 @@ import rateLimit from 'express-rate-limit';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config, assertSafeConfig } from './config.js';
-import { migrate, db } from './db/db.js';
+import { getSupabase, isSupabaseConfigured } from './db/db.js';
 import { newId, hashPassword } from './utils/auth.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.resolve(__dirname, '../../public');
 
 assertSafeConfig();
-migrate();
 await seedAdmin().catch((e) => console.error('Admin seed failed', e));
 
 const { optionalAuth } = await import('./middleware/auth.js');
@@ -134,12 +133,19 @@ app.use((req, res, next) => {
 app.use(errorHandler);
 
 async function seedAdmin() {
+  if (!isSupabaseConfigured()) return;
+  const sb = getSupabase();
   const email = config.adminEmail.toLowerCase();
-  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+  const { data: existing } = await sb.from('users').select('id').eq('email', email).maybeSingle();
   if (existing) return;
   const passwordHash = await hashPassword(config.adminPassword);
-  db.prepare('INSERT INTO users (id,name,email,password_hash,role) VALUES (?,?,?,?,?)')
-    .run(newId('usr'), 'CareerLoop Admin', email, passwordHash, 'admin');
+  await sb.from('users').insert({
+    id: newId('usr'),
+    name: 'CareerLoop Admin',
+    email,
+    password_hash: passwordHash,
+    role: 'admin',
+  });
   console.log(`[seed] Admin user created: ${email}`);
 }
 
@@ -151,7 +157,6 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   const shutdown = (signal) => {
     console.log(`\n${signal} received, shutting down...`);
     server.close(() => {
-      try { db.close(); } catch {}
       process.exit(0);
     });
     setTimeout(() => process.exit(1), 10000).unref();

@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { db } from '../db/db.js';
+import { getSupabase, nowIso } from '../db/db.js';
 import { parse, schemas } from '../utils/validate.js';
 import { newId } from '../utils/auth.js';
 import { requireAdmin, requireAuth } from '../middleware/auth.js';
@@ -7,71 +7,122 @@ import { audit } from '../utils/audit.js';
 
 export const jobsRouter = Router();
 
-const listStmt = db.prepare(`
-  SELECT * FROM jobs
-  WHERE is_active = 1
-    AND (@type IS NULL OR type = @type)
-    AND (@q IS NULL OR lower(title) LIKE @q OR lower(company) LIKE @q OR lower(location) LIKE @q OR lower(tags) LIKE @q)
-  ORDER BY created_at DESC
-  LIMIT @limit OFFSET @offset
-`);
-const countStmt = db.prepare(`
-  SELECT COUNT(*) as total FROM jobs
-  WHERE is_active = 1
-    AND (@type IS NULL OR type = @type)
-    AND (@q IS NULL OR lower(title) LIKE @q OR lower(company) LIKE @q OR lower(location) LIKE @q OR lower(tags) LIKE @q)
-`);
-const getStmt = db.prepare('SELECT * FROM jobs WHERE id = ?');
-const insertStmt = db.prepare(`INSERT INTO jobs (id,title,company,location,type,work_mode,description,apply_url,tags,is_active) VALUES (@id,@title,@company,@location,@type,@work_mode,@description,@apply_url,@tags,@is_active)`);
-const deleteStmt = db.prepare('DELETE FROM jobs WHERE id = ?');
-
 function mapJob(row) {
   if (!row) return null;
-  return { ...row, tags: JSON.parse(row.tags || '[]'), is_active: !!row.is_active };
+  let tags = [];
+  try {
+    tags = Array.isArray(row.tags) ? row.tags : JSON.parse(row.tags || '[]');
+  } catch {
+    tags = [];
+  }
+  return { ...row, tags, is_active: !!row.is_active };
 }
 
-jobsRouter.get('/', (req, res) => {
-  const type = req.query.type === 'job' || req.query.type === 'internship' ? req.query.type : null;
-  const qRaw = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
-  const q = qRaw ? `%${qRaw.slice(0, 100)}%` : null;
-  const limit = Math.min(Math.max(Number(req.query.limit) || 20, 1), 100);
-  const offset = Math.max(Number(req.query.offset) || 0, 0);
-  const items = listStmt.all({ type, q, limit, offset }).map(mapJob);
-  const { total } = countStmt.get({ type, q });
-  res.json({ items, total, limit, offset });
+jobsRouter.get('/', async (req, res, next) => {
+  try {
+    const type = req.query.type === 'job' || req.query.type === 'internship' ? req.query.type : null;
+    const qRaw = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const limit = Math.min(Math.max(Number(req.query.limit) || 20, 1), 100);
+    const offset = Math.max(Number(req.query.offset) || 0, 0);
+
+    let query = getSupabase()
+      .from('jobs')
+      .select('*', { count: 'exact' })
+      .eq('is_active', 1)
+      .order('created_at', { ascending: false })
+      .range(offset, offset + limit - 1);
+
+    if (type) query = query.eq('type', type);
+    if (qRaw) {
+      const q = qRaw.slice(0, 100);
+      query = query.or(`title.ilike.%${q}%,company.ilike.%${q}%,location.ilike.%${q}%,tags.ilike.%${q}%`);
+    }
+
+    const { data, count, error } = await query;
+    if (error) throw new Error(error.message);
+    res.json({ items: (data || []).map(mapJob), total: count ?? 0, limit, offset });
+  } catch (e) {
+    next(e);
+  }
 });
 
-jobsRouter.get('/:id', (req, res) => {
-  const item = mapJob(getStmt.get(req.params.id));
-  if (!item || !item.is_active) return res.status(404).json({ error: 'Job not found' });
-  res.json({ item });
+jobsRouter.get('/:id', async (req, res, next) => {
+  try {
+    const { data, error } = await getSupabase()
+      .from('jobs')
+      .select('*')
+      .eq('id', req.params.id)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    const item = mapJob(data);
+    if (!item || !item.is_active) return res.status(404).json({ error: 'Job not found' });
+    res.json({ item });
+  } catch (e) {
+    next(e);
+  }
 });
 
-jobsRouter.post('/', requireAuth, requireAdmin, (req, res, next) => {
+jobsRouter.post('/', requireAuth, requireAdmin, async (req, res, next) => {
   try {
     const body = parse(schemas.job, req.body);
-    const item = { id: newId('job'), ...body, tags: JSON.stringify(body.tags || []), is_active: body.is_active ? 1 : 0 };
-    insertStmt.run(item);
+    const item = {
+      id: newId('job'),
+      ...body,
+      tags: JSON.stringify(body.tags || []),
+      is_active: body.is_active ? 1 : 0,
+    };
+    const { data, error } = await getSupabase().from('jobs').insert(item).select('*').single();
+    if (error) throw new Error(error.message);
     audit(req, 'job.create', { id: item.id, title: item.title });
-    res.status(201).json({ item: mapJob(getStmt.get(item.id)) });
-  } catch (e) { next(e); }
+    res.status(201).json({ item: mapJob(data) });
+  } catch (e) {
+    next(e);
+  }
 });
 
-jobsRouter.patch('/:id', requireAuth, requireAdmin, (req, res, next) => {
+jobsRouter.patch('/:id', requireAuth, requireAdmin, async (req, res, next) => {
   try {
-    const existing = getStmt.get(req.params.id);
+    const sb = getSupabase();
+    const { data: existing } = await sb.from('jobs').select('*').eq('id', req.params.id).maybeSingle();
     if (!existing) return res.status(404).json({ error: 'Job not found' });
     const body = parse(schemas.jobUpdate, req.body);
     const merged = { ...mapJob(existing), ...body };
-    const stmt = db.prepare(`UPDATE jobs SET title=@title,company=@company,location=@location,type=@type,work_mode=@work_mode,description=@description,apply_url=@apply_url,tags=@tags,is_active=@is_active,updated_at=datetime('now') WHERE id=@id`);
-    stmt.run({ ...merged, tags: JSON.stringify(merged.tags || []), is_active: merged.is_active ? 1 : 0, id: req.params.id });
-    res.json({ item: mapJob(getStmt.get(req.params.id)) });
-  } catch (e) { next(e); }
+    const { data, error } = await sb
+      .from('jobs')
+      .update({
+        title: merged.title,
+        company: merged.company,
+        location: merged.location,
+        type: merged.type,
+        work_mode: merged.work_mode,
+        description: merged.description,
+        apply_url: merged.apply_url,
+        tags: JSON.stringify(merged.tags || []),
+        is_active: merged.is_active ? 1 : 0,
+        updated_at: nowIso(),
+      })
+      .eq('id', req.params.id)
+      .select('*')
+      .single();
+    if (error) throw new Error(error.message);
+    res.json({ item: mapJob(data) });
+  } catch (e) {
+    next(e);
+  }
 });
 
-jobsRouter.delete('/:id', requireAuth, requireAdmin, (req, res) => {
-  const info = deleteStmt.run(req.params.id);
-  if (!info.changes) return res.status(404).json({ error: 'Job not found' });
-  audit(req, 'job.delete', { id: req.params.id });
-  res.json({ ok: true });
+jobsRouter.delete('/:id', requireAuth, requireAdmin, async (req, res, next) => {
+  try {
+    const { data, error } = await getSupabase()
+      .from('jobs')
+      .delete()
+      .eq('id', req.params.id)
+      .select('id');
+    if (error) throw new Error(error.message);
+    if (!data || data.length === 0) return res.status(404).json({ error: 'Job not found' });
+    audit(req, 'job.delete', { id: req.params.id });
+    res.json({ ok: true });
+  } catch (e) {
+    next(e);
+  }
 });
